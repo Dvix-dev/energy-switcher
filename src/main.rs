@@ -58,7 +58,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(App::new(cc, cfg, shared)))
+            Ok(Box::new(App::new(cc, cfg, shared, start_hidden)))
         }),
     )
 }
@@ -82,8 +82,10 @@ fn single_instance_guard() -> Option<isize> {
         return Some(mutex);
     }
     // La otra instancia puede estar todavia creando su icono de bandeja.
+    let mut woken = false;
     for attempt in 0..30 {
         if tray::wake_existing_instance() {
+            woken = true;
             break;
         }
         if attempt < 29 {
@@ -91,7 +93,36 @@ fn single_instance_guard() -> Option<isize> {
         }
     }
     unsafe { CloseHandle(mutex as *mut c_void) };
+
+    // Si el aviso no llego (por ejemplo, la otra copia corre como administrador y
+    // esta no), no se sale en silencio: se explica que ya hay una instancia viva.
+    if !woken {
+        notify_already_running();
+    }
     None
+}
+
+const MB_ICONINFORMATION: u32 = 0x40;
+const MB_TOPMOST: u32 = 0x40000;
+const MB_SETFOREGROUND: u32 = 0x10000;
+
+fn notify_already_running() {
+    let text = wide(
+        "Energy Switcher ya se está ejecutando, pero no he podido mostrar su ventana.\n\n\
+         Pasa cuando la copia que ya está abierta tiene permisos distintos a esta, \
+         normalmente porque se lanzó como administrador.\n\n\
+         Abre el icono de Energy Switcher en la bandeja del sistema, o ejecuta esta \
+         versión con los mismos permisos.",
+    );
+    let title = wide("Energy Switcher");
+    unsafe {
+        MessageBoxW(
+            0,
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
+        );
+    }
 }
 
 /// Diagnostico rapido sin abrir la ventana: `--plans`, `--active`, `--processes`, `--set <guid>`.
@@ -155,6 +186,8 @@ struct App {
     tab: Tab,
     icon: egui::TextureHandle,
     quitting: bool,
+    /// `--hidden`: la ventana debe quedar oculta en la bandeja desde el arranque.
+    hide_on_first_frame: bool,
 }
 
 impl App {
@@ -162,6 +195,7 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         config: config::Config,
         shared: Arc<Mutex<scheduler::Shared>>,
+        start_hidden: bool,
     ) -> Self {
         let icon = cc.egui_ctx.load_texture(
             "app-icon",
@@ -182,6 +216,7 @@ impl App {
             tab: Tab::Energy,
             icon,
             quitting: false,
+            hide_on_first_frame: start_hidden,
         }
     }
 
@@ -228,6 +263,15 @@ impl Drop for App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // `ViewportBuilder::with_visible(false)` no basta: el backend muestra la
+        // ventana al crear el contexto, asi que `--hidden` se aplica aqui, ocultando
+        // tambien el handle de Windows para que no aparezca ni un instante.
+        if self.hide_on_first_frame {
+            self.hide_on_first_frame = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            tray::hide_main_window();
+        }
+
         // Otra instancia (o el icono de bandeja) pidio mostrar la ventana oculta.
         if tray::take_wake_request() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -752,6 +796,11 @@ fn settings_tab(ui: &mut egui::Ui, config: &mut config::Config) -> bool {
 fn footer(ui: &mut egui::Ui, status: &str) {
     ui.add_space(2.0);
     ui.label(RichText::new(status).size(11.0).color(theme::MUTED));
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MessageBoxW(hwnd: isize, text: *const u16, title: *const u16, kind: u32) -> i32;
 }
 
 #[link(name = "kernel32")]
