@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 const WM_APP: u32 = 0x8000;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -19,6 +19,12 @@ const SW_SHOWNORMAL: i32 = 1;
 const ID_OPEN: usize = 1001;
 const ID_QUIT: usize = 1002;
 
+const TRAY_CLASS: &str = "EnergySwitcherTray";
+/// Mensaje registrado en el sistema: lo usa una segunda instancia para pedir
+/// que esta muestre la ventana que tiene oculta.
+const WAKE_NAME: &str = "EnergySwitcher.ShowWindow.4C1E";
+static WAKE_MESSAGE: AtomicU32 = AtomicU32::new(0);
+
 const NIM_ADD: u32 = 0;
 const NIM_DELETE: u32 = 2;
 const NIF_MESSAGE: u32 = 0x1;
@@ -29,9 +35,44 @@ const TPM_RETURNCMD: u32 = 0x0100;
 const TPM_RIGHTBUTTON: u32 = 0x0002;
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static WAKE_UI: AtomicBool = AtomicBool::new(false);
 
 pub fn quit_requested() -> bool {
     QUIT_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Consume el aviso de "muestra la ventana" pendiente, para que el hilo de la
+/// interfaz lo confirme con los comandos de egui.
+pub fn take_wake_request() -> bool {
+    WAKE_UI.swap(false, Ordering::SeqCst)
+}
+
+fn wake_message() -> u32 {
+    let cached = WAKE_MESSAGE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let id = unsafe { RegisterWindowMessageW(wide(WAKE_NAME).as_ptr()) };
+    if id != 0 {
+        WAKE_MESSAGE.store(id, Ordering::Relaxed);
+    }
+    id
+}
+
+/// Pide a otra instancia ya en marcha que muestre su ventana. Devuelve `true` si
+/// encontro su ventana de bandeja y le entrego el aviso.
+pub fn wake_existing_instance() -> bool {
+    let message = wake_message();
+    if message == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = FindWindowW(wide(TRAY_CLASS).as_ptr(), ptr::null());
+        if hwnd == 0 {
+            return false;
+        }
+        PostMessageW(hwnd, message, 0, 0) != 0
+    }
 }
 
 #[repr(C)]
@@ -190,6 +231,11 @@ unsafe fn show_menu(hwnd: isize) {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
+    if msg == wake_message() {
+        show_main_window();
+        WAKE_UI.store(true, Ordering::SeqCst);
+        return 0;
+    }
     if msg == TRAY_CALLBACK {
         match lparam as u32 {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
@@ -210,7 +256,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
 pub fn spawn() {
     std::thread::spawn(|| unsafe {
         let instance = GetModuleHandleW(ptr::null());
-        let class_name = wide("EnergySwitcherTray");
+        let class_name = wide(TRAY_CLASS);
         let class = WndClassW {
             style: 0,
             wnd_proc: Some(wnd_proc),
@@ -323,6 +369,8 @@ unsafe extern "system" {
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
     fn LoadIconW(instance: isize, name: *const u16) -> isize;
+    fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
 }
 
 #[link(name = "shell32")]

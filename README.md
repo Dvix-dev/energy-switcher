@@ -25,6 +25,7 @@ No es un envoltorio de Electron ni de WebView: es una ventana nativa con `eframe
 - **Reglas por proceso** — aplica un plan cuando cierto proceso **está abierto** o **deja de estarlo** (por ejemplo: `game.exe` → Alto rendimiento, y al cerrarlo → Equilibrado).
 - **Plan por defecto** — el que se aplica cuando ninguna regla coincide, o «Sin cambios» para no tocar nada.
 - **Bandeja del sistema** — el botón de cerrar puede dejar la app en la bandeja (por defecto) o terminar el proceso. Menú con *Abrir* y *Salir*.
+- **Instancia única** — si abres la app otra vez estando ya en la bandeja, recupera esa misma ventana en lugar de lanzar una copia nueva.
 - **Arranque con Windows** — un interruptor que registra la app en `HKCU\...\Run` con `--hidden`, para que empiece minimizada en la bandeja.
 - **Consumo mínimo** — ~0 s de CPU en reposo y ~70 MB de memoria; sondea procesos cada 1,5 s solo si hay reglas activas.
 

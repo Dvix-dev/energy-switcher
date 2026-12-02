@@ -8,6 +8,8 @@ mod scheduler;
 mod theme;
 mod tray;
 
+use std::ffi::c_void;
+use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +24,13 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let start_hidden = args.iter().any(|arg| arg == "--hidden");
+
+    // Una sola instancia por sesion: si ya hay una abierta (aunque este oculta en la
+    // bandeja), se le pide que muestre su ventana en lugar de arrancar otra copia.
+    let _instance = match single_instance_guard() {
+        Some(handle) => handle,
+        None => return Ok(()),
+    };
 
     let cfg = config::Config::load();
     autostart::sync(cfg.start_with_windows);
@@ -52,6 +61,37 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(App::new(cc, cfg, shared)))
         }),
     )
+}
+
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Toma el mutex con nombre que identifica a la instancia en marcha. Devuelve `None`
+/// cuando ya habia otra: en ese caso le pide que muestre su ventana y esta copia sale.
+fn single_instance_guard() -> Option<isize> {
+    let name = wide("Local\\EnergySwitcher.SingleInstance");
+    let mutex = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+    if mutex == 0 {
+        // Sin mutex (caso raro) la app funciona igual que antes.
+        return Some(0);
+    }
+    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        return Some(mutex);
+    }
+    // La otra instancia puede estar todavia creando su icono de bandeja.
+    for attempt in 0..30 {
+        if tray::wake_existing_instance() {
+            break;
+        }
+        if attempt < 29 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    unsafe { CloseHandle(mutex as *mut c_void) };
+    None
 }
 
 /// Diagnostico rapido sin abrir la ventana: `--plans`, `--active`, `--processes`, `--set <guid>`.
@@ -188,6 +228,12 @@ impl Drop for App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Otra instancia (o el icono de bandeja) pidio mostrar la ventana oculta.
+        if tray::take_wake_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
         if tray::quit_requested() && !self.quitting {
             self.quitting = true;
             self.config.save();
@@ -706,4 +752,11 @@ fn settings_tab(ui: &mut egui::Ui, config: &mut config::Config) -> bool {
 fn footer(ui: &mut egui::Ui, status: &str) {
     ui.add_space(2.0);
     ui.label(RichText::new(status).size(11.0).color(theme::MUTED));
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> isize;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetLastError() -> u32;
 }
